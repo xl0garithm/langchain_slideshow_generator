@@ -6,7 +6,7 @@ Generate professional presentations with AI-powered content and **Gemini 3 Pro (
 
 - **Two Input Modes**:
   - **Topic Mode**: Enter a topic and let AI research and generate content
-  - **File Mode**: Provide an outline or notes to convert into slides
+  - **File Mode**: Provide an outline or notes to convert into slides — point it at a single file **or a whole folder**. Folders are walked recursively; supported text files (`.md`, `.markdown`, `.txt`, `.rst`, `.csv`, `.tsv`, `.json`, `.yaml`/`.yml`) are concatenated, and CSV/TSV files are rendered as markdown tables (first 100 data rows).
 
 - **Multi-Agent Workflow**:
   1. **Research Agent**: Gathers information or fact-checks provided content
@@ -15,6 +15,10 @@ Generate professional presentations with AI-powered content and **Gemini 3 Pro (
   4. **Image Prompt Agent**: Creates detailed prompts for image generation
   5. **Image Generator Agent**: Calls Gemini 3 Pro (Nano Banana Pro) for images
   6. **Export Agent**: Assembles Marp markdown and exports to PDF/PPTX
+
+- **Web Research Toggle**: In File Mode, web fact-checking is **off by default** (the document is treated as the source of truth) — ideal for internal, private, or fictional content. You can opt in per run. Topic Mode always uses web research.
+
+- **Resumable Runs**: Progress is checkpointed after each step. If a run is interrupted (e.g. a transient Gemini `503 high demand` error), re-run and choose **"Resume an interrupted generation"** to continue without redoing finished work. Transient API errors are also retried automatically with backoff.
 
 - **Smart Layout Decisions**: AI decides which slides benefit from full infographics vs text-only
 
@@ -25,7 +29,7 @@ Generate professional presentations with AI-powered content and **Gemini 3 Pro (
 - Python 3.10+
 - Node.js (for Marp CLI)
 - API Key:
-  - `GEMINI_API_KEY` - For text and image generation (uses Gemini 2.0 Flash for text, Gemini 3 Pro for images)
+  - `GEMINI_API_KEY` - For text and image generation (uses Gemini 3.5 Flash for text, Gemini 3 Pro Image for images)
 
 ## Installation
 
@@ -67,7 +71,7 @@ python main.py
 ### Interactive Prompts
 
 1. **Input Mode**: Choose between topic research or file input
-2. **Topic/File**: Enter your topic or select a file
+2. **Topic/File**: Enter your topic, or select a single input file or a folder of files
 3. **Audience Level**: Beginner, Intermediate, or Advanced
 4. **Number of Slides**: 3-50 slides
 5. **Visual Theme**: Describe the style for generated images
@@ -144,6 +148,10 @@ output/your_presentation/
 
 ### "Missing API key" error
 Make sure you have a `.env` file with `GEMINI_API_KEY` set.
+
+### "503 high demand" / rate-limit errors
+- These transient errors are retried automatically with exponential backoff.
+- If a run still aborts, your progress is saved — re-run and pick **"Resume an interrupted generation"** to continue.
 
 ### Image generation fails
 - Check your `GEMINI_API_KEY` is valid

@@ -11,7 +11,11 @@ Contains 6 specialized agents:
 
 import os
 import re
+import sys
 import json
+import time
+import random
+import shutil
 import subprocess
 from typing import Optional
 from pathlib import Path
@@ -35,6 +39,55 @@ def agent_log(agent_name: str, action: str, details: str = "", style: str = "dim
             if line.strip():
                 console.print(f"  [cyan]┃[/cyan]   [{style}]{line[:100]}{'...' if len(line) > 100 else ''}[/{style}]")
 
+# Transient API failures (rate limits, capacity) worth retrying.
+RETRYABLE_HINTS = (
+    "503", "unavailable", "high demand", "overloaded",
+    "429", "resource_exhausted", "rate limit", "quota",
+    "500", "internal", "deadline", "timeout",
+)
+
+
+class EmptyImageResponse(Exception):
+    """The image model returned a response containing no image.
+
+    This happens intermittently (and on occasional safety filtering); it isn't
+    an exception from the API, so we raise our own and treat it as retryable.
+    """
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """Heuristically decide whether an API error is worth retrying."""
+    if isinstance(exc, EmptyImageResponse):
+        return True
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (429, 500, 503):
+        return True
+    msg = str(exc).lower()
+    return any(hint in msg for hint in RETRYABLE_HINTS)
+
+
+def with_retry(fn, *, max_attempts: int = 5, base_delay: float = 2.0, label: str = "API call"):
+    """Call ``fn`` with exponential backoff on transient errors.
+
+    Retries 429/500/503-style failures; re-raises immediately on anything else
+    or once attempts are exhausted.
+    """
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - we inspect then re-raise
+            if attempt >= max_attempts or not _is_retryable(exc):
+                raise
+            delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0, 1)
+            agent_log(
+                "Retry",
+                f"{label} failed (attempt {attempt}/{max_attempts}) — retrying in {delay:.1f}s",
+                str(exc)[:100],
+                style="yellow",
+            )
+            time.sleep(delay)
+
+
 # Lazy-load Gemini client
 _client = None
 
@@ -47,11 +100,14 @@ def get_client():
 
 
 def llm_generate(prompt: str) -> str:
-    """Generate text using Gemini 2.0 Flash."""
+    """Generate text using Gemini 3.5 Flash (with retry on transient errors)."""
     client = get_client()
-    response = client.models.generate_content(
-        model="gemini-2.0-flash",
-        contents=[prompt],
+    response = with_retry(
+        lambda: client.models.generate_content(
+            model="gemini-3.5-flash",
+            contents=[prompt],
+        ),
+        label="Gemini 3.5 Flash text",
     )
     return response.text
 
@@ -103,8 +159,24 @@ Format your response as structured notes that can be used to create presentation
     else:
         # File mode: Fact-check the provided content
         content = state.get("input_file_content", "")
+
+        # When the document is the source of truth (e.g. internal/private/fictional
+        # material), web verification is pointless or actively harmful — the model
+        # may "correct" accurate facts against irrelevant search hits. Default off.
+        if not state.get("web_research", False):
+            agent_log(
+                "Research Agent",
+                "Skipping web verification",
+                "Using the provided document as the source of truth (no web search)",
+            )
+            agent_log("Research Agent", "✓ Complete", "Document treated as authoritative")
+            return {
+                "research_results": "",
+                "status": "Research skipped (document is source of truth)",
+            }
+
         agent_log("Research Agent", "Fact-checking mode", f"Content length: {len(content)} chars")
-        
+
         # Extract key claims to verify
         extract_prompt = f"""Analyze this content and extract the key factual claims that should be verified:
 
@@ -592,10 +664,43 @@ Generate:"""
 # 4. IMAGE PROMPT AGENT
 # =============================================================================
 
+def _parse_mermaid_items(content: str) -> list:
+    """Extract the verbatim labels from a mermaid block, in order.
+
+    Handles `timeline` (``year : a | b``) and node-based diagrams
+    (``A[Label]``, ``B(Label)``, ``C{Label}``). Returns a list of strings like
+    ``["2011 — Founded in Charlotte, NC; Launched Best Checking", ...]`` so the
+    real text can be fed straight to the image model instead of being rewritten.
+    """
+    m = re.search(r"```mermaid\s*\n(.*?)```", content, flags=re.DOTALL)
+    body = m.group(1) if m else content
+
+    diagram_keywords = ("timeline", "flowchart td", "flowchart lr", "graph td",
+                        "graph lr", "sequencediagram", "gantt", "pie")
+    items = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or line.lower() in diagram_keywords:
+            continue
+        if line.lower().startswith(("title ", "section ")):
+            continue
+        if " : " in line:  # timeline entry: "2011 : Founded ... | Launched ..."
+            left, right = line.split(" : ", 1)
+            items.append(f"{left.strip()} — {right.replace(' | ', '; ').strip()}")
+            continue
+        # Node-based diagrams: pull labels inside [], (), {}
+        labels = re.findall(r"[\[\(\{]\s*\"?(.*?)\"?\s*[\]\)\}]", line)
+        for lab in labels:
+            lab = lab.strip()
+            if lab:
+                items.append(lab)
+    return items
+
+
 def image_prompt_agent(state: dict) -> dict:
     """
     Image Prompt Agent: Generates detailed image prompts for infographic slides.
-    
+
     Input from state: slides, image_theme, current_slide_idx
     Output to state: slides (with image_prompt updated for current slide), status
     """
@@ -622,26 +727,53 @@ def image_prompt_agent(state: dict) -> dict:
     has_mermaid = "mermaid" in slide['content'].lower()
     if has_mermaid:
         agent_log("Image Prompt Agent", "Detected: Mermaid diagram", "Will convert to visual")
-    
+
+    # For diagrams we can parse, build the image prompt DETERMINISTICALLY from the
+    # real labels and instruct verbatim rendering. This avoids the lossy LLM
+    # rewrite that previously dropped the actual text and let the image model
+    # invent generic milestones / placeholder text.
     if has_mermaid:
+        items = _parse_mermaid_items(slide['content'])
+        if items:
+            numbered = "\n".join(f"{i + 1}. {it}" for i, it in enumerate(items))
+            agent_log("Image Prompt Agent", "Parsed diagram", f"{len(items)} items (verbatim)")
+            image_prompt = f"""A clean, professional 16:9 widescreen presentation infographic.
+
+Title, render exactly: "{slide['title']}"
+Visual style: {image_theme}; flat design, bold readable sans-serif text, subtle accents, small relevant flat icon per node, Apple Keynote aesthetic.
+
+Render EXACTLY the following {len(items)} items, in this order, as connected nodes along a clean horizontal timeline/flow. Use this text VERBATIM — do NOT paraphrase, shorten, summarize, reorder, translate, invent, or add any items:
+
+{numbered}
+
+LAYOUT RULES:
+- Each item appears EXACTLY ONCE, as a single node/card. Do NOT repeat any year, label, or description anywhere else in the image (no duplicate text above and below a node).
+- Within each node, show the leading year/label prominently at the top and the rest of that item's text directly beneath it, grouped together.
+- Alternate nodes above/below the connecting line if helpful, but never duplicate a node's text to do so.
+
+CRITICAL: Every word of text appearing in the image must come from the list above and the title. Do NOT add any other words, headings, labels, captions, or any placeholder / "Lorem ipsum" text."""
+            slides[idx]["image_prompt"] = image_prompt
+            agent_log("Image Prompt Agent", "✓ Prompt built", image_prompt[:100])
+            return {
+                "slides": slides,
+                "status": f"Built verbatim image prompt for slide {idx}"
+            }
+        # Unparseable mermaid → fall back to the LLM-written prompt below.
         prompt = f"""Create a clean slide graphic for this content.
 
 Title: {slide['title']}
 Content: {slide['content']}
 Theme: {image_theme}
 
-Create a CLEAN but visually appealing graphic:
-- Timeline: horizontal line with styled nodes/markers and text labels
-- Flowchart: rounded rectangles with connecting arrows, subtle styling
-- Diagram: clean boxes with icons and labeled connections
+Create a CLEAN but visually appealing graphic with a horizontal timeline or
+connected flow, styled nodes/markers, and the EXACT text labels from the content
+(do not invent or use placeholder text).
 
 STYLE GUIDELINES:
 - Clean, flat design with subtle accents
 - Bold readable text with some typographic flair
 - Simple icons or small illustrations for visual interest
 - Subtle color variations (not complex gradients)
-- Light drop shadows OK, but no heavy 3D effects
-- Some personality but not overwhelming
 - 16:9 widescreen, presentation quality
 
 Think: modern flat design, clean but not boring. Apple Keynote style.
@@ -727,25 +859,29 @@ def image_gen_agent(state: dict) -> dict:
         # Initialize Gemini client
         client = genai.Client()
         
-        agent_log("Image Gen Agent", "API Call: Gemini 3 Pro Image", "gemini-3-pro-image-preview")
+        agent_log("Image Gen Agent", "API Call: Gemini 3 Pro Image", "gemini-3-pro-image")
         agent_log("Image Gen Agent", "Prompt", slide["image_prompt"][:80] + "...")
-        
-        # Generate image using Gemini 3 Pro Image Preview (Nano Banana Pro)
-        response = client.models.generate_content(
-            model="gemini-3-pro-image-preview",
-            contents=[slide["image_prompt"]],
-        )
-        
-        # Save the generated image
-        for part in response.parts:
-            if part.inline_data is not None:
-                image = part.as_image()
-                image_path = f"{output_dir}/slide_{idx}.png"
-                image.save(image_path)
-                slides[idx]["image_path"] = image_path
-                agent_log("Image Gen Agent", "✓ Image saved", f"{image_path}")
-                break
-        
+
+        def _generate_image():
+            """Call the model and extract the image, retrying empty responses."""
+            response = client.models.generate_content(
+                model="gemini-3-pro-image",
+                contents=[slide["image_prompt"]],
+            )
+            for part in response.parts:
+                if part.inline_data is not None:
+                    return part.as_image()
+            # Response had no image (intermittent / filtered) — retry as transient.
+            raise EmptyImageResponse(f"no image returned for slide {idx}")
+
+        # Generate image using Gemini 3 Pro Image (Nano Banana Pro)
+        image = with_retry(_generate_image, label=f"Gemini 3 Pro image (slide {idx})")
+
+        image_path = f"{output_dir}/slide_{idx}.png"
+        image.save(image_path)
+        slides[idx]["image_path"] = image_path
+        agent_log("Image Gen Agent", "✓ Image saved", f"{image_path}")
+
         return {
             "slides": slides,
             "status": f"Generated image for slide {idx}"
@@ -765,10 +901,65 @@ def image_gen_agent(state: dict) -> dict:
 # 6. ASSEMBLE MARKDOWN
 # =============================================================================
 
+def _prepare_logo(src: Path, dst: Path):
+    """Copy the logo into the deck, knocking out a near-white background.
+
+    Logos are often opaque PNGs on a white background, which show as a white box
+    on slides. This makes near-white pixels transparent. If the logo already has
+    real transparency, it's copied unchanged.
+    """
+    try:
+        from PIL import Image
+
+        im = Image.open(src).convert("RGBA")
+        pixels = list(im.getdata())
+
+        # Already has meaningful transparency? Leave it alone.
+        if any(a < 250 for (_, _, _, a) in pixels):
+            im.save(dst)
+            return
+
+        knocked = [
+            (r, g, b, 0) if (r >= 230 and g >= 230 and b >= 230) else (r, g, b, a)
+            for (r, g, b, a) in pixels
+        ]
+        im.putdata(knocked)
+        im.save(dst)
+    except Exception:
+        shutil.copy(src, dst)  # fall back to a plain copy on any error
+
+
+def _demote_mermaid(content: str) -> str:
+    """Convert raw ```mermaid blocks into plain readable text.
+
+    Marp doesn't render mermaid, so a slide without a generated image would
+    otherwise show an ugly raw code box. This turns timeline-style entries into
+    bullets and strips diagram syntax so the fallback is at least legible.
+    """
+    skip_keywords = ("timeline", "graph td", "graph lr", "flowchart td", "flowchart lr", "sequencediagram")
+
+    def convert(match):
+        lines = []
+        for raw in match.group(1).splitlines():
+            line = raw.strip()
+            if not line or line.lower() in skip_keywords:
+                continue
+            if line.lower().startswith(("title ", "section ")):
+                lines.append(f"**{line.split(' ', 1)[1]}**")
+            elif " : " in line:
+                left, right = line.split(" : ", 1)
+                lines.append(f"- **{left.strip()}** — {right.replace(' | ', '; ').strip()}")
+            else:
+                lines.append(f"- {line}")
+        return "\n".join(lines)
+
+    return re.sub(r"```mermaid\s*\n(.*?)```", convert, content, flags=re.DOTALL)
+
+
 def assemble_markdown(state: dict) -> dict:
     """
     Assemble the final Marp markdown file from slides.
-    
+
     Input from state: slides, output_dir, topic, author_name, company_name, logo_path
     Output to state: final_md_path, status
     """
@@ -791,7 +982,7 @@ def assemble_markdown(state: dict) -> dict:
     if logo_path and Path(logo_path).exists():
         agent_log("Assemble Agent", "Copying logo", logo_path)
         logo_filename = Path(logo_path).name
-        shutil.copy(logo_path, Path(output_dir) / logo_filename)
+        _prepare_logo(Path(logo_path), Path(output_dir) / logo_filename)
     
     # Build logo CSS if logo is present (using ::before so ::after stays for page numbers)
     logo_css = ""
@@ -924,9 +1115,10 @@ style: |
             if author_company_parts:
                 md_content += f"<div class='author-info'>{' | '.join(author_company_parts)}</div>\n\n"
         else:
-            # Regular text slide - use markdown content
+            # Regular text slide - use markdown content (mermaid demoted to text,
+            # since Marp can't render it and there's no generated image here).
             md_content += f"# {slide['title']}\n\n"
-            md_content += f"{slide['content']}\n\n"
+            md_content += f"{_demote_mermaid(slide['content'])}\n\n"
         
         md_content += "---\n\n"
     
@@ -955,10 +1147,87 @@ style: |
 # 7. EXPORT AGENT
 # =============================================================================
 
+def _resolve_marp() -> Optional[list]:
+    """Locate the Marp CLI. Prefers a locally installed binary, then npx.
+
+    Returns the base command list (e.g. ``["/path/marp.cmd"]`` or
+    ``["npx", "marp"]``), or ``None`` if Marp can't be found.
+    """
+    local_bin = Path("node_modules") / ".bin"
+    candidates = ["marp.cmd", "marp"] if os.name == "nt" else ["marp"]
+    for name in candidates:
+        cand = local_bin / name
+        if cand.exists():
+            return [str(cand.resolve())]
+
+    npx = shutil.which("npx")  # on Windows this is npx.cmd
+    if npx:
+        return [npx, "marp"]
+    return None
+
+
+def _find_browser() -> Optional[str]:
+    """Locate an installed Chrome/Edge for Marp's PDF/PPTX rendering.
+
+    Marp uses puppeteer-core, which does NOT bundle a browser — without one it
+    may hang trying to download Chromium. Passing CHROME_PATH avoids that.
+    """
+    env = os.environ.get("CHROME_PATH")
+    if env and Path(env).exists():
+        return env
+
+    candidates = []
+    if os.name == "nt":
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pfx86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            rf"{pf}\Google\Chrome\Application\chrome.exe",
+            rf"{pfx86}\Google\Chrome\Application\chrome.exe",
+            rf"{local}\Google\Chrome\Application\chrome.exe",
+            rf"{pf}\Microsoft\Edge\Application\msedge.exe",
+            rf"{pfx86}\Microsoft\Edge\Application\msedge.exe",
+        ]
+    elif sys.platform == "darwin":
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+    else:
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"):
+            found = shutil.which(name)
+            if found:
+                return found
+
+    for cand in candidates:
+        if cand and Path(cand).exists():
+            return cand
+    return None
+
+
+def _run_marp(base: list, args: list, env: dict = None, timeout: int = 180) -> subprocess.CompletedProcess:
+    """Run a Marp command, routing .cmd/.bat through cmd.exe on Windows.
+
+    Windows CreateProcess can't execute batch wrappers (npx.cmd, marp.cmd)
+    directly, which is why a bare ``["npx", ...]`` call fails with WinError 2.
+
+    ``--no-stdin`` + ``stdin=DEVNULL`` are essential: when Marp's stdin is not a
+    TTY (e.g. output is captured), it otherwise blocks forever waiting for a
+    Markdown document to be piped in. A timeout is a final safety net.
+    """
+    cmd = base + args + ["--no-stdin"]
+    if os.name == "nt":
+        cmd = ["cmd", "/c"] + cmd
+    return subprocess.run(
+        cmd, capture_output=True, text=True, env=env, timeout=timeout,
+        stdin=subprocess.DEVNULL,
+    )
+
+
 def export_agent(state: dict) -> dict:
     """
     Export Agent: Calls Marp CLI to generate PDF and PPTX.
-    
+
     Input from state: final_md_path, output_dir
     Output to state: pdf_path, pptx_path, status
     """
@@ -966,19 +1235,35 @@ def export_agent(state: dict) -> dict:
     md_file = output_dir / "slides.md"
     pdf_path = output_dir / "slides.pdf"
     pptx_path = output_dir / "slides.pptx"
-    
+
     agent_log("Export Agent", "Starting export", str(output_dir))
-    
+
     errors = []
-    
+
+    marp_base = _resolve_marp()
+    if marp_base is None:
+        msg = "Marp CLI not found. Run 'npm install' in the project directory."
+        agent_log("Export Agent", "✗ Marp unavailable", msg, style="red")
+        return {
+            "pdf_path": "",
+            "pptx_path": "",
+            "status": f"Export skipped: {msg} (slides.md was still generated)",
+        }
+
+    # Point Marp at an installed browser so it doesn't hang downloading Chromium.
+    run_env = os.environ.copy()
+    browser = _find_browser()
+    if browser:
+        run_env["CHROME_PATH"] = browser
+        agent_log("Export Agent", "Using browser", browser)
+    else:
+        agent_log("Export Agent", "No Chrome/Edge found",
+                  "Install Chrome or set CHROME_PATH; PDF/PPTX may fail", style="yellow")
+
     # Generate PDF
     agent_log("Export Agent", "Tool Call: Marp CLI", "Generating PDF...")
     try:
-        result = subprocess.run(
-            ["npx", "marp", str(md_file), "--pdf", "-o", str(pdf_path), "--allow-local-files"],
-            capture_output=True,
-            text=True,
-        )
+        result = _run_marp(marp_base, [str(md_file), "--pdf", "-o", str(pdf_path), "--allow-local-files"], env=run_env)
         if result.returncode != 0:
             errors.append(f"PDF: {result.stderr[:200]}")
             agent_log("Export Agent", "✗ PDF failed", result.stderr[:80], style="red")
@@ -987,15 +1272,11 @@ def export_agent(state: dict) -> dict:
     except Exception as e:
         errors.append(f"PDF: {str(e)}")
         agent_log("Export Agent", "✗ PDF error", str(e)[:80], style="red")
-    
+
     # Generate PPTX
     agent_log("Export Agent", "Tool Call: Marp CLI", "Generating PPTX...")
     try:
-        result = subprocess.run(
-            ["npx", "marp", str(md_file), "--pptx", "-o", str(pptx_path), "--allow-local-files"],
-            capture_output=True,
-            text=True,
-        )
+        result = _run_marp(marp_base, [str(md_file), "--pptx", "-o", str(pptx_path), "--allow-local-files"], env=run_env)
         if result.returncode != 0:
             errors.append(f"PPTX: {result.stderr[:200]}")
             agent_log("Export Agent", "✗ PPTX failed", result.stderr[:80], style="red")
@@ -1004,7 +1285,7 @@ def export_agent(state: dict) -> dict:
     except Exception as e:
         errors.append(f"PPTX: {str(e)}")
         agent_log("Export Agent", "✗ PPTX error", str(e)[:80], style="red")
-    
+
     if errors:
         status = f"Export completed with errors: {'; '.join(errors)}"
     else:

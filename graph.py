@@ -24,6 +24,7 @@ class SlideGenState(TypedDict):
     # User inputs
     input_mode: str                 # "file" or "topic"
     input_file_content: Optional[str]
+    web_research: bool              # Whether to use web search (always on for topic mode)
     topic: str
     num_slides: int
     audience: str                   # "beginner", "intermediate", "advanced"
@@ -151,12 +152,14 @@ def create_initial_state(
     input_file_content: Optional[str] = None,
     author_name: str = "",
     company_name: str = "",
-    logo_path: Optional[str] = None
+    logo_path: Optional[str] = None,
+    web_research: bool = False
 ) -> SlideGenState:
     """Create the initial state for the workflow."""
     return SlideGenState(
         input_mode=input_mode,
         input_file_content=input_file_content,
+        web_research=web_research,
         topic=topic,
         num_slides=num_slides,
         audience=audience,

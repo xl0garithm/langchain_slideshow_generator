@@ -65,13 +65,90 @@ def check_api_keys():
     return True
 
 
-def get_file_content(file_path: str) -> str:
-    """Read content from a file."""
+# File types we know how to read as text. CSVs get rendered as markdown tables;
+# everything else is read verbatim.
+SUPPORTED_INPUT_EXTENSIONS = {
+    ".md", ".markdown", ".txt", ".text", ".rst",
+    ".csv", ".tsv", ".json", ".yaml", ".yml",
+}
+
+# Cap rows rendered per CSV so a large data file doesn't blow the LLM context.
+CSV_MAX_ROWS = 100
+
+
+def _read_text_file(file_path: Path) -> str:
+    """Read a single text file, tolerating odd encodings."""
+    return file_path.read_text(encoding="utf-8", errors="replace")
+
+
+def _csv_to_markdown(file_path: Path) -> str:
+    """Render a CSV/TSV file as a markdown table (truncated if very large)."""
+    import csv
+
+    delimiter = "\t" if file_path.suffix.lower() == ".tsv" else ","
+    with open(file_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+        rows = list(csv.reader(f, delimiter=delimiter))
+
+    if not rows:
+        return "_(empty file)_"
+
+    header, *body = rows
+    truncated = len(body) > CSV_MAX_ROWS
+    body = body[:CSV_MAX_ROWS]
+
+    def fmt(cells):
+        return "| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |"
+
+    lines = [fmt(header), "| " + " | ".join("---" for _ in header) + " |"]
+    lines += [fmt(r) for r in body]
+    if truncated:
+        lines.append(f"\n_(showing first {CSV_MAX_ROWS} of {len(rows) - 1} data rows)_")
+    return "\n".join(lines)
+
+
+def _format_one_file(file_path: Path, base: Path) -> str:
+    """Read one file and wrap it with a labeled header for the LLM."""
+    rel = file_path.relative_to(base) if base else file_path.name
+    if file_path.suffix.lower() in (".csv", ".tsv"):
+        body = _csv_to_markdown(file_path)
+    else:
+        body = _read_text_file(file_path)
+    return f"## File: {rel}\n\n{body}"
+
+
+def get_file_content(path: str) -> str:
+    """Read content from a file or, if given a directory, every supported file in it.
+
+    Directories are walked recursively; supported text files are concatenated in
+    sorted order, each prefixed with a header. CSV/TSV files are rendered as
+    markdown tables. Returns an empty string on failure.
+    """
     try:
-        with open(file_path, 'r') as f:
-            return f.read()
+        p = Path(path).expanduser()
+
+        if p.is_dir():
+            files = sorted(
+                f for f in p.rglob("*")
+                if f.is_file() and f.suffix.lower() in SUPPORTED_INPUT_EXTENSIONS
+            )
+            if not files:
+                console.print(
+                    f"[red]No supported files found in {path}[/red]\n"
+                    f"[dim]Supported: {', '.join(sorted(SUPPORTED_INPUT_EXTENSIONS))}[/dim]"
+                )
+                return ""
+            console.print(f"[green]✓ Found {len(files)} file(s) in folder[/green]")
+            for f in files:
+                console.print(f"  [dim]• {f.relative_to(p)}[/dim]")
+            return "\n\n---\n\n".join(_format_one_file(f, p) for f in files)
+
+        if p.is_file():
+            return _format_one_file(p, p.parent)
+
+        console.print(f"[red]Path not found: {path}[/red]")
+        return ""
     except Exception as e:
-        console.print(f"[red]Error reading file: {e}[/red]")
+        console.print(f"[red]Error reading input: {e}[/red]")
         return ""
 
 
@@ -199,8 +276,84 @@ def list_existing_presentations() -> list:
     for folder in sorted(output_base.iterdir(), reverse=True):
         if folder.is_dir() and (folder / "slides.md").exists():
             presentations.append(str(folder))
-    
+
     return presentations
+
+
+# =============================================================================
+# CHECKPOINT / RESUME
+# =============================================================================
+# A checkpoint is a JSON snapshot written into the output dir after each
+# completed step, so an interrupted run (e.g. an API 503 during image
+# generation) can be resumed without redoing finished work.
+
+import json
+
+CHECKPOINT_FILE = ".checkpoint.json"
+
+# Human-readable labels for each saved stage.
+STAGE_LABELS = {
+    "research": "research done — content pending",
+    "content": "content generated — review pending",
+    "selection": "infographics selected — images pending",
+    "images": "generating images",
+}
+
+
+def _checkpoint_path(output_dir: str) -> Path:
+    return Path(output_dir) / CHECKPOINT_FILE
+
+
+def save_checkpoint(state: dict, stage: str, config: dict, selected_infographics=None):
+    """Write a resume snapshot to the output directory."""
+    try:
+        Path(state["output_dir"]).mkdir(parents=True, exist_ok=True)
+        payload = {
+            "stage": stage,
+            "state": state,
+            "config": config,
+            "selected_infographics": selected_infographics,
+        }
+        with open(_checkpoint_path(state["output_dir"]), "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        # Checkpointing must never crash the run.
+        console.print(f"[dim yellow]⚠ Could not save checkpoint: {e}[/dim yellow]")
+
+
+def load_checkpoint(output_dir: str):
+    """Load a resume snapshot, or None if absent/unreadable."""
+    path = _checkpoint_path(output_dir)
+    if not path.exists():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def clear_checkpoint(output_dir: str):
+    """Remove the checkpoint once a run completes successfully."""
+    try:
+        _checkpoint_path(output_dir).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def list_resumable() -> list:
+    """Find output folders with a saved checkpoint. Returns [(dir, stage), ...]."""
+    output_base = Path("./output")
+    if not output_base.exists():
+        return []
+
+    resumable = []
+    for folder in sorted(output_base.iterdir(), reverse=True):
+        if folder.is_dir():
+            ckpt = load_checkpoint(str(folder))
+            if ckpt:
+                resumable.append((str(folder), ckpt.get("stage", "unknown")))
+    return resumable
 
 
 def collect_input():
@@ -212,7 +365,7 @@ def collect_input():
         "How would you like to create your presentation?",
         choices=[
             questionary.Choice("From topic (AI researches and generates content)", value="topic"),
-            questionary.Choice("From file (provide outline/notes to convert)", value="file"),
+            questionary.Choice("From file or folder (provide outline/notes to convert)", value="file"),
         ],
         style=custom_style
     ).ask()
@@ -222,26 +375,38 @@ def collect_input():
     
     # Get topic or file
     input_file_content = None
-    
+    # Topic mode always needs web research; file mode defaults to off (the
+    # document is the source of truth) but the user can opt in.
+    web_research = input_mode == "topic"
+
     if input_mode == "file":
         file_path = questionary.path(
-            "Select your input file:",
+            "Select your input file or folder:",
             style=custom_style
         ).ask()
-        
+
         if file_path is None:
             return None
-            
+
         input_file_content = get_file_content(file_path)
         if not input_file_content:
             return None
-        
-        console.print(f"[green]✓ Loaded file: {len(input_file_content)} characters[/green]")
-        
+
+        console.print(f"[green]✓ Loaded input: {len(input_file_content)} characters[/green]")
+
         topic = questionary.text(
             "What is the main topic/title for this presentation?",
             style=custom_style
         ).ask()
+
+        web_research = questionary.confirm(
+            "Verify the document's claims with a web search?",
+            instruction="(say No for internal, private, or fictional content)",
+            default=False,
+            style=custom_style
+        ).ask()
+        if web_research is None:
+            return None
     else:
         topic = questionary.text(
             "Enter your presentation topic:",
@@ -358,6 +523,7 @@ def collect_input():
     return {
         "input_mode": input_mode,
         "input_file_content": input_file_content,
+        "web_research": web_research,
         "topic": topic,
         "num_slides": int(num_slides),
         "audience": audience,
@@ -378,6 +544,7 @@ def show_summary(config: dict):
     table.add_row("Input Mode", config["input_mode"].title())
     if config.get("input_file_content"):
         table.add_row("Input File", f"{len(config['input_file_content'])} characters loaded")
+    table.add_row("Web Research", "Yes" if config.get("web_research") else "No (document is source of truth)")
     table.add_row("Topic", config["topic"])
     table.add_row("Audience", config["audience"].title())
     table.add_row("Slides", f"~{config['num_slides']}")
@@ -459,15 +626,13 @@ def human_review_slides(slides: list, output_dir: str, topic: str) -> tuple:
     console.print("[dim]Select slides that would benefit from visual infographics.[/dim]")
     console.print("[dim]Use SPACE to select, ENTER to confirm.[/dim]\n")
     
-    # Build choices (exclude title slide)
+    # Build choices (title slide included — it can be a full-image infographic too)
     choices = []
     for i, slide in enumerate(slides):
-        if i == 0:  # Skip title slide
-            continue
-        choices.append(questionary.Choice(
-            title=f"Slide {i}: {slide['title'][:50]}",
-            value=i
-        ))
+        label = f"Slide {i}: {slide['title'][:50]}"
+        if i == 0:
+            label += "  (title)"
+        choices.append(questionary.Choice(title=label, value=i))
     
     selected = questionary.checkbox(
         "Which slides should have infographics?",
@@ -483,112 +648,141 @@ def human_review_slides(slides: list, output_dir: str, topic: str) -> tuple:
     return True, selected
 
 
-def run_workflow(config: dict):
-    """Run the LangGraph workflow with human-in-the-loop review."""
+def run_workflow(config: dict, resume_data: dict = None):
+    """Run the slide-generation workflow with human-in-the-loop review.
+
+    Saves a checkpoint after each step so an interrupted run can resume.
+    Pass ``resume_data`` (from :func:`load_checkpoint`) to continue a prior run.
+    """
     from agents import research_agent, content_agent, visual_decision_agent, image_prompt_agent, image_gen_agent, assemble_markdown, export_agent
-    
-    # Create initial state
-    state = create_initial_state(
-        input_mode=config["input_mode"],
-        topic=config["topic"],
-        num_slides=config["num_slides"],
-        audience=config["audience"],
-        image_theme=config["image_theme"],
-        output_dir=config["output_dir"],
-        input_file_content=config.get("input_file_content"),
-        author_name=config.get("author_name", ""),
-        company_name=config.get("company_name", ""),
-        logo_path=config.get("logo_path"),
-    )
-    
-    console.print("\n[bold cyan]🚀 Phase 1: Content Generation[/bold cyan]\n")
-    
-    # Debug: confirm file content is loaded
-    if state.get("input_file_content"):
-        console.print(f"  [dim]📄 Input file loaded: {len(state['input_file_content'])} chars[/dim]")
-    
-    # PHASE 1: Research + Content Generation
+
+    if resume_data:
+        state = resume_data["state"]
+        stage = resume_data.get("stage")
+        selected_infographics = resume_data.get("selected_infographics")
+        console.print(f"\n[bold green]▶️  Resuming from: {STAGE_LABELS.get(stage, stage)}[/bold green]\n")
+    else:
+        state = create_initial_state(
+            input_mode=config["input_mode"],
+            topic=config["topic"],
+            num_slides=config["num_slides"],
+            audience=config["audience"],
+            image_theme=config["image_theme"],
+            output_dir=config["output_dir"],
+            input_file_content=config.get("input_file_content"),
+            author_name=config.get("author_name", ""),
+            company_name=config.get("company_name", ""),
+            logo_path=config.get("logo_path"),
+            web_research=config.get("web_research", False),
+        )
+        stage = None
+        selected_infographics = None
+
+    # Stages that are already finished when resuming.
+    done = set()
+    if stage == "research":
+        done = {"research"}
+    elif stage == "content":
+        done = {"research", "content"}
+    elif stage == "selection":
+        done = {"research", "content", "selection"}
+    elif stage == "images":
+        done = {"research", "content", "selection"}  # images resume per-slide below
+
     try:
-        console.print("  [cyan]🔍 Researching topic...[/cyan]")
-        result = research_agent(state)
-        state = {**state, **result}
-        console.print("  [green]✓ Research complete[/green]")
-        
-        console.print("  [cyan]📝 Generating slide content...[/cyan]")
-        result = content_agent(state)
-        state = {**state, **result}
-        console.print(f"  [green]✓ Generated {len(state['slides'])} slides[/green]")
-        
+        # PHASE 1: Research + Content Generation
+        if "content" not in done:
+            console.print("\n[bold cyan]🚀 Phase 1: Content Generation[/bold cyan]\n")
+            if state.get("input_file_content"):
+                console.print(f"  [dim]📄 Input loaded: {len(state['input_file_content'])} chars[/dim]")
+
+            if "research" not in done:
+                console.print("  [cyan]🔍 Researching topic...[/cyan]")
+                state = {**state, **research_agent(state)}
+                console.print("  [green]✓ Research complete[/green]")
+                save_checkpoint(state, "research", config)
+
+            console.print("  [cyan]📝 Generating slide content...[/cyan]")
+            state = {**state, **content_agent(state)}
+            console.print(f"  [green]✓ Generated {len(state['slides'])} slides[/green]")
+            save_checkpoint(state, "content", config)
+
+        # PHASE 2: Human Review + infographic selection
+        if "selection" not in done:
+            approved, human_selected = human_review_slides(
+                state["slides"], config["output_dir"], config["topic"]
+            )
+            if not approved:
+                console.print("\n[yellow]Generation cancelled by user.[/yellow]")
+                clear_checkpoint(state["output_dir"])
+                return None
+
+            console.print("\n[cyan]🎨 Getting AI recommendations for additional infographics...[/cyan]")
+            state = {**state, **visual_decision_agent(state)}
+
+            # Human selections are mandatory; merge with the agent's recommendations.
+            agent_infographics = set(s["index"] for s in state["slides"] if s["layout"] == "infographic")
+            human_infographics = set(human_selected)
+            final_infographics = agent_infographics.union(human_infographics)
+
+            for slide in state["slides"]:
+                slide["layout"] = "infographic" if slide["index"] in final_infographics else "text"
+
+            console.print(f"[green]✓ Final selection: {len(final_infographics)} infographics[/green]")
+            console.print(f"  [dim](Your picks: {len(human_infographics)}, AI added: {len(agent_infographics - human_infographics)})[/dim]")
+
+            selected_infographics = sorted(final_infographics)
+            save_checkpoint(state, "selection", config, selected_infographics)
+
+        # PHASE 3: Image Generation (resumes per-slide, skipping ones already done)
+        infographic_list = selected_infographics or []
+        if infographic_list:
+            pending = [i for i in infographic_list
+                       if not (i < len(state["slides"]) and state["slides"][i].get("image_path"))]
+            already = len(infographic_list) - len(pending)
+            console.print(f"\n[bold cyan]🚀 Phase 2: Generating {len(infographic_list)} Infographics[/bold cyan]")
+            if already:
+                console.print(f"  [dim]↩ {already} already generated — skipping[/dim]")
+            console.print()
+
+            for idx in pending:
+                state["current_slide_idx"] = idx
+
+                console.print(f"  [cyan]💭 Creating prompt for slide {idx}...[/cyan]")
+                state = {**state, **image_prompt_agent(state)}
+
+                console.print(f"  [cyan]🖼️  Generating image for slide {idx}...[/cyan]")
+                state = {**state, **image_gen_agent(state)}
+
+                if idx < len(state["slides"]) and state["slides"][idx].get("image_path"):
+                    console.print(f"  [green]✓ Image saved for slide {idx}[/green]")
+                else:
+                    console.print(f"  [yellow]⚠ Image generation failed for slide {idx}[/yellow]")
+
+                # Persist after each image so a mid-loop failure resumes here.
+                save_checkpoint(state, "images", config, selected_infographics)
+
+        # PHASE 4: Assemble and Export
+        console.print("\n[bold cyan]🚀 Phase 3: Final Assembly[/bold cyan]\n")
+
+        console.print("  [cyan]📄 Assembling markdown...[/cyan]")
+        state = {**state, **assemble_markdown(state)}
+        console.print("  [green]✓ Markdown saved[/green]")
+
+        console.print("  [cyan]📦 Exporting PDF & PPTX...[/cyan]")
+        state = {**state, **export_agent(state)}
+        console.print("  [green]✓ Export complete[/green]")
+
     except Exception as e:
-        console.print(f"\n[red]Error during content generation: {e}[/red]")
+        console.print(f"\n[red]Error during generation: {e}[/red]")
+        console.print(
+            "[yellow]Progress was checkpointed. Re-run and choose "
+            "\"Resume an interrupted generation\" to continue from here.[/yellow]"
+        )
         return None
-    
-    # PHASE 2: Human Review
-    approved, selected_infographics = human_review_slides(
-        state["slides"], 
-        config["output_dir"],
-        config["topic"]
-    )
-    
-    if not approved:
-        console.print("\n[yellow]Generation cancelled by user.[/yellow]")
-        return None
-    
-    # Run visual decision agent for its recommendations
-    console.print("\n[cyan]🎨 Getting AI recommendations for additional infographics...[/cyan]")
-    from agents import visual_decision_agent
-    result = visual_decision_agent(state)
-    state = {**state, **result}
-    
-    # Merge: Human selections are MANDATORY, plus agent's recommendations
-    agent_infographics = set(s["index"] for s in state["slides"] if s["layout"] == "infographic")
-    human_infographics = set(selected_infographics)
-    final_infographics = agent_infographics.union(human_infographics)
-    
-    # Apply merged selections
-    for slide in state["slides"]:
-        if slide["index"] in final_infographics:
-            slide["layout"] = "infographic"
-        else:
-            slide["layout"] = "text"
-    
-    console.print(f"[green]✓ Final selection: {len(final_infographics)} infographics[/green]")
-    console.print(f"  [dim](Your picks: {len(human_infographics)}, AI added: {len(agent_infographics - human_infographics)})[/dim]")
-    
-    # PHASE 3: Image Generation for all selected slides
-    if final_infographics:
-        infographic_list = sorted(final_infographics)
-        console.print(f"\n[bold cyan]🚀 Phase 2: Generating {len(infographic_list)} Infographics[/bold cyan]\n")
-        
-        for idx in infographic_list:
-            state["current_slide_idx"] = idx
-            
-            console.print(f"  [cyan]💭 Creating prompt for slide {idx}...[/cyan]")
-            result = image_prompt_agent(state)
-            state = {**state, **result}
-            
-            console.print(f"  [cyan]🖼️  Generating image for slide {idx}...[/cyan]")
-            result = image_gen_agent(state)
-            state = {**state, **result}
-            
-            if idx < len(state["slides"]) and state["slides"][idx].get("image_path"):
-                console.print(f"  [green]✓ Image saved for slide {idx}[/green]")
-            else:
-                console.print(f"  [yellow]⚠ Image generation failed for slide {idx}[/yellow]")
-    
-    # PHASE 4: Assemble and Export
-    console.print("\n[bold cyan]🚀 Phase 3: Final Assembly[/bold cyan]\n")
-    
-    console.print("  [cyan]📄 Assembling markdown...[/cyan]")
-    result = assemble_markdown(state)
-    state = {**state, **result}
-    console.print(f"  [green]✓ Markdown saved[/green]")
-    
-    console.print("  [cyan]📦 Exporting PDF & PPTX...[/cyan]")
-    result = export_agent(state)
-    state = {**state, **result}
-    console.print(f"  [green]✓ Export complete[/green]")
-    
+
+    # Success — drop the checkpoint.
+    clear_checkpoint(state["output_dir"])
     return state
 
 
@@ -796,8 +990,8 @@ def regenerate_slide_image(state: dict, slide_idx: int, config: dict) -> dict:
     """Regenerate the image for a specific slide."""
     from google import genai
     from pathlib import Path
-    from agents import llm_generate
-    
+    from agents import llm_generate, with_retry, EmptyImageResponse
+
     slide = state["slides"][slide_idx]
     output_dir = state["output_dir"]
     
@@ -821,21 +1015,24 @@ Output ONLY the image generation prompt."""
     with console.status(f"[cyan]Generating image for slide {slide_idx}..."):
         try:
             client = genai.Client()
-            response = client.models.generate_content(
-                model="gemini-3-pro-image-preview",
-                contents=[slide["image_prompt"]],
-            )
-            
+
+            def _generate_image():
+                response = client.models.generate_content(
+                    model="gemini-3-pro-image",
+                    contents=[slide["image_prompt"]],
+                )
+                for part in response.parts:
+                    if part.inline_data is not None:
+                        return part.as_image()
+                raise EmptyImageResponse(f"no image returned for slide {slide_idx}")
+
+            image = with_retry(_generate_image, label=f"Gemini 3 Pro image (slide {slide_idx})")
+
             Path(output_dir).mkdir(parents=True, exist_ok=True)
-            
-            for part in response.parts:
-                if part.inline_data is not None:
-                    image = part.as_image()
-                    image_path = f"{output_dir}/slide_{slide_idx}.png"
-                    image.save(image_path)
-                    state["slides"][slide_idx]["image_path"] = image_path
-                    console.print(f"[green]✅ Image generated: {image_path}[/green]")
-                    break
+            image_path = f"{output_dir}/slide_{slide_idx}.png"
+            image.save(image_path)
+            state["slides"][slide_idx]["image_path"] = image_path
+            console.print(f"[green]✅ Image generated: {image_path}[/green]")
         except Exception as e:
             console.print(f"[red]❌ Image generation failed: {e}[/red]")
     
@@ -850,26 +1047,58 @@ def main():
     if not check_api_keys():
         sys.exit(1)
     
-    # Check for existing presentations
+    # Check for existing presentations and interrupted runs
     existing = list_existing_presentations()
-    
-    # Choose mode: new or edit existing
+    resumable = list_resumable()
+
+    # Choose mode: resume, new, or edit existing
     mode_choices = [
         questionary.Choice("🆕 Create a new presentation", value="new"),
     ]
+    if resumable:
+        mode_choices.append(questionary.Choice(f"▶️  Resume an interrupted generation ({len(resumable)} found)", value="resume"))
     if existing:
         mode_choices.append(questionary.Choice(f"📂 Edit existing presentation ({len(existing)} found)", value="edit"))
-    
+
     mode = questionary.select(
         "What would you like to do?",
         choices=mode_choices,
         style=custom_style
     ).ask()
-    
+
     if mode is None:
         console.print("\n[yellow]Cancelled.[/yellow]")
         sys.exit(0)
-    
+
+    if mode == "resume":
+        resume_choices = [
+            questionary.Choice(f"{Path(d).name}  [{STAGE_LABELS.get(stage, stage)}]", value=d)
+            for d, stage in resumable
+        ]
+        selected_dir = questionary.select(
+            "Select a generation to resume:",
+            choices=resume_choices,
+            style=custom_style
+        ).ask()
+
+        if selected_dir is None:
+            console.print("\n[yellow]Cancelled.[/yellow]")
+            sys.exit(0)
+
+        checkpoint = load_checkpoint(selected_dir)
+        if checkpoint is None:
+            console.print("[red]Could not load checkpoint.[/red]")
+            sys.exit(1)
+
+        config = checkpoint["config"]
+        final_state = run_workflow(config, resume_data=checkpoint)
+
+        if final_state:
+            show_results(final_state)
+            final_state = review_and_adjust(final_state, config)
+            show_results(final_state)
+        return
+
     if mode == "edit":
         # Select which presentation to edit
         presentation_choices = [
@@ -960,7 +1189,17 @@ def main():
         console.print()
         if questionary.confirm("Open output directory?", default=False, style=custom_style).ask():
             import subprocess
-            subprocess.run(["xdg-open", final_state["output_dir"]], check=False)
+            out = final_state["output_dir"]
+            try:
+                if os.name == "nt":
+                    os.startfile(os.path.normpath(out))  # noqa: S606 - Windows shell open
+                elif sys.platform == "darwin":
+                    subprocess.run(["open", out], check=False)
+                else:
+                    subprocess.run(["xdg-open", out], check=False)
+            except Exception as e:
+                console.print(f"[yellow]Could not open folder automatically: {e}[/yellow]")
+                console.print(f"[dim]Output is at: {out}[/dim]")
     
     console.print("\n[dim]Thank you for using LangGraph Slide Generator![/dim]\n")
 
